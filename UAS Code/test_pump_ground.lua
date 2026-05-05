@@ -50,8 +50,8 @@ local RC_SWITCH_OPTION = 300   -- Scripting1 (change if using a different option
 local PUMP_SERVO_FUNCTION = 94  -- Script1 — UPDATE THIS FOR YOUR SETUP
 
 -- PWM values for pump
-local PUMP_OFF_PWM = 1000   -- ESC armed but motor off (no flow)
-local PUMP_ON_PWM  = 1800   -- Full pump power
+local PUMP_OFF_PWM = 1500   -- ESC armed but motor off (no flow)
+local PUMP_ON_PWM  = 2000   -- Full pump power
 
 -- How often the script checks the switch (milliseconds)
 -- 100ms = 10 Hz. No need to change this.
