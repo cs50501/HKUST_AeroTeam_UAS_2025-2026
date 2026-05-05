@@ -43,11 +43,11 @@
 -- RC7_OPTION = 301 → use 301 here
 -- RC6_OPTION = 301 → use 301 here
 -- Must match what you set in RCx_OPTION parameter
-local RC_SWITCH_OPTION = 301   -- Scripting2 (change if using a different option number)
+local RC_SWITCH_OPTION = 300   -- Scripting1 (change if using a different option number)
 
 -- Servo function number matching your pump output
 -- Must match SERVOx_FUNCTION on the servo rail pin your pump ESC is connected to
-local PUMP_SERVO_FUNCTION = 74  -- Motor7 — UPDATE THIS FOR YOUR SETUP
+local PUMP_SERVO_FUNCTION = 94  -- Script1 — UPDATE THIS FOR YOUR SETUP
 
 -- PWM values for pump
 local PUMP_OFF_PWM = 1000   -- ESC armed but motor off (no flow)
@@ -82,13 +82,13 @@ end
 -- =====================================================
 
 local function pump_on()
-    servo.set_output(PUMP_SERVO_FUNCTION, PUMP_ON_PWM)
+    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_ON_PWM)
     pump_active = true
     status("Pump ON  (" .. PUMP_ON_PWM .. " PWM)")
 end
 
 local function pump_off()
-    servo.set_output(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
+    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
     pump_active = false
     status("Pump OFF (" .. PUMP_OFF_PWM .. " PWM)")
 end
