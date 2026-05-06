@@ -110,6 +110,9 @@ local fts_output_count = 0
 local script_start_ms = 0
 local rc_seen_once = false
 
+local fts_switch_armed_after_low = false
+local reset_switch_armed_after_low = false
+
 -- =============================================================
 -- LOGGING
 -- =============================================================
@@ -286,11 +289,24 @@ local function check_manual_trigger()
         return nil
     end
 
-    if switch_is_high(fts_switch) then
-        return "Manual FTS switch HIGH"
+    -- Safety for ground testing:
+    -- Do not allow FTS to trigger immediately at boot if the switch is already HIGH.
+    -- The script must first see the FTS switch LOW, then a later HIGH.
+    if not switch_is_high(fts_switch) then
+        if not fts_switch_armed_after_low then
+            alert("FTS switch seen LOW. Manual FTS trigger is now armed.")
+        end
+
+        fts_switch_armed_after_low = true
+        return nil
     end
 
-    return nil
+    if not fts_switch_armed_after_low then
+        warning("FTS switch is HIGH at startup. Ignoring until switch is moved LOW first.")
+        return nil
+    end
+
+    return "Manual FTS switch HIGH"
 end
 
 local function rc_loss_detected_now()
@@ -414,7 +430,17 @@ local function check_reset_switch()
         return
     end
 
-    if fts_triggered and switch_is_high(reset_switch) then
+    -- Same idea: reset switch must be seen LOW first.
+    if not switch_is_high(reset_switch) then
+        reset_switch_armed_after_low = true
+        return
+    end
+
+    if not reset_switch_armed_after_low then
+        return
+    end
+
+    if fts_triggered then
         if fts_switch and switch_is_high(fts_switch) then
             warning("Lower manual FTS switch before reset.")
             return
@@ -471,35 +497,34 @@ init_outputs()
 
 fts_switch = rc:find_channel_for_option(FTS_SWITCH_OPTION)
 if fts_switch then
-    status("Manual FTS switch found: RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
+    alert("Manual FTS switch FOUND: RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
 else
-    warning("Manual FTS switch not found. Set RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
+    alert("Manual FTS switch NOT FOUND. Set RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
 end
 
 reset_switch = rc:find_channel_for_option(RESET_SWITCH_OPTION)
 if reset_switch then
-    status("Ground-test reset switch found: RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION))
+    alert("Ground-test reset switch FOUND: RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION))
 else
-    status("No reset switch found. Set RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION) ..
-        " or reboot to reset after FTS trigger.")
+    alert("Ground-test reset switch NOT FOUND. Set RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION))
 end
 
 if RC_LOSS_FLAG_OPTION ~= nil then
     rc_loss_flag_switch = rc:find_channel_for_option(RC_LOSS_FLAG_OPTION)
 
     if rc_loss_flag_switch then
-        status("RC-loss flag switch found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
+        alert("RC-loss flag switch found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
     else
-        warning("RC-loss flag switch not found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
+        alert("RC-loss flag switch not found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
     end
 else
-    status("No receiver failsafe flag switch configured. Using no-PWM RC loss check only.")
+    alert("No receiver failsafe flag switch configured. Using no-PWM RC loss check only.")
 end
 
 reset_outputs()
 
-status("Check Mission Planner Servo Output tab.")
-status("FTS switch HIGH should activate FTS immediately.")
-status("Radio off should start 5s RC-loss countdown only after RC has been seen once.")
+alert("Check Mission Planner Servo Output tab.")
+alert("FTS switch HIGH should activate FTS immediately.")
+alert("Radio off should start 5s RC-loss countdown only after RC has been seen once.")
 
 return update, UPDATE_RATE_MS
