@@ -1,66 +1,111 @@
 -- =============================================================
--- FTS GROUND TEST SCRIPT for ArduPlane
--- Ground test only. Props removed.
+-- MODULAR FTS GROUND TEST SCRIPT for ArduPlane
+-- Ground test only. Props removed. Motor safety link removed.
 -- =============================================================
 
--- =====================================================
--- CONFIGURATION
--- These are SERVO FUNCTION numbers, not physical pin numbers.
--- They must match the SERVOx_FUNCTION values in Mission Planner.
--- =====================================================
+-- =============================================================
+-- CONFIG
+-- =============================================================
 
-local SERVO_FUNC_THROTTLE = 70   -- Throttle
-local SERVO_FUNC_ELEVATOR = 19   -- Elevator
-local SERVO_FUNC_AILERON  = 4    -- Aileron
-local SERVO_FUNC_RUDDER   = 21   -- Rudder
+-- IMPORTANT:
+-- These are SERVO FUNCTION numbers, not physical output numbers.
+-- The script will find the physical SERVO output channel automatically.
+-- Check Mission Planner > Servo Output and SERVOx_FUNCTION.
 
--- Use 2 if your flap output uses SERVOx_FUNCTION = 2.
--- Use 3 only if your aircraft actually uses Automatic Flaps.
-local SERVO_FUNC_FLAP     = 2    -- Flap
+local SERVO_FUNC_AILERON  = 4
+local SERVO_FUNC_FLAP     = 2      -- use 2 for Flap, 3 if you actually use Automatic Flaps
+local SERVO_FUNC_THROTTLE = 70
+local SERVO_FUNC_ELEVATOR = 19
+local SERVO_FUNC_RUDDER   = 21
 
--- RC switch options
--- Example: set RC7_OPTION = 300 for FTS trigger
--- Example: set RC6_OPTION = 302 for reset switch
-local FTS_SWITCH_OPTION   = 300  -- Scripting1
-local RESET_SWITCH_OPTION = 302  -- Scripting3, ground test reset only
+-- RC auxiliary switch options.
+-- If pump uses Scripting1 = 300, use Scripting2 = 301 for FTS.
+local FTS_SWITCH_OPTION      = 301     -- Scripting2, e.g. set RC7_OPTION = 301
+local RESET_SWITCH_OPTION    = 302     -- Scripting3, ground-test reset only
 
--- RC-loss timer
-local RC_LOSS_TIMEOUT_MS = 5000
-local UPDATE_RATE_MS     = 100
+-- Optional receiver failsafe flag switch.
+-- Leave nil for now unless you configure a receiver channel to go HIGH on radio loss.
+-- Example later: local RC_LOSS_FLAG_OPTION = 303
+local RC_LOSS_FLAG_OPTION    = nil
 
--- =====================================================
--- FTS PWM VALUES
--- Change these after checking actual physical direction.
--- =====================================================
+-- RC loss detection.
+-- This watches whether an RC input channel disappears.
+-- 1 means RC input channel 1, not SERVO1.
+local RC_MONITOR_CH          = 1
+local RC_LOSS_TIMEOUT_MS     = 5000
 
-local FTS_THROTTLE_PWM = 1000    -- motor off
-local FTS_ELEVATOR_PWM = 2000    -- expected nose-up
-local FTS_AILERON_PWM  = 2000    -- expected roll-right
-local FTS_RUDDER_PWM   = 2000    -- expected yaw-right
-local FTS_FLAP_PWM     = 2000    -- full deflection
+-- Script timing.
+local UPDATE_RATE_MS         = 50
+local OUTPUT_TIMEOUT_MS      = 200     -- must be longer than UPDATE_RATE_MS
 
--- Neutral / reset values for ground testing only
-local RESET_THROTTLE_PWM = 1000
-local RESET_ELEVATOR_PWM = 1500
-local RESET_AILERON_PWM  = 1500
-local RESET_RUDDER_PWM   = 1500
-local RESET_FLAP_PWM     = 1000
+-- Enable/disable trigger modules.
+local ENABLE_MANUAL_TRIGGER  = true
+local ENABLE_RC_LOSS_TRIGGER = true
+local ENABLE_GEOFENCE        = false   -- set true later after fence testing
+local ENABLE_RESET_SWITCH    = true    -- ground test only; remove/disable for flight version
 
--- =====================================================
+-- =============================================================
+-- FTS OUTPUT COMMANDS
+-- Change these after checking real physical direction.
+-- =============================================================
+
+local OUTPUTS = {
+    {
+        name = "Throttle",
+        func = SERVO_FUNC_THROTTLE,
+        fts_pwm = 1000,     -- motor off
+        reset_pwm = 1000,
+        required = true
+    },
+    {
+        name = "Elevator",
+        func = SERVO_FUNC_ELEVATOR,
+        fts_pwm = 2000,     -- expected full nose-up; verify physically
+        reset_pwm = 1500,
+        required = true
+    },
+    {
+        name = "Aileron",
+        func = SERVO_FUNC_AILERON,
+        fts_pwm = 2000,     -- expected full right roll; verify physically
+        reset_pwm = 1500,
+        required = true
+    },
+    {
+        name = "Rudder",
+        func = SERVO_FUNC_RUDDER,
+        fts_pwm = 2000,     -- expected full right yaw; verify physically
+        reset_pwm = 1500,
+        required = true
+    },
+    {
+        name = "Flap",
+        func = SERVO_FUNC_FLAP,
+        fts_pwm = 2000,     -- full deflection; verify physically
+        reset_pwm = 1000,
+        required = false
+    }
+}
+
+-- =============================================================
 -- STATE
--- =====================================================
+-- =============================================================
 
-local fts_triggered      = false
-local fts_switch         = nil
-local reset_switch       = nil
-local rc_loss_elapsed_ms = 0
-local last_rc_ok         = true
-local last_countdown     = -1
-local fts_output_count   = 0
+local fts_triggered = false
+local fts_reason = "None"
 
--- =====================================================
+local fts_switch = nil
+local reset_switch = nil
+local rc_loss_flag_switch = nil
+
+local rc_loss_start_ms = nil
+local last_rc_loss_state = false
+local last_countdown_sec = -1
+local fts_output_count = 0
+
+-- =============================================================
 -- LOGGING
--- =====================================================
+-- =============================================================
 
 local function status(msg)
     gcs:send_text(5, "FTS TEST: " .. msg)
@@ -74,203 +119,324 @@ local function alert(msg)
     gcs:send_text(0, "FTS TEST ALERT: " .. msg)
 end
 
--- =====================================================
--- OUTPUT HELPERS
--- =====================================================
-
-local function set_output(func, pwm)
-    SRV_Channels:set_output_pwm(func, pwm)
+local function now_ms()
+    return millis():tofloat()
 end
 
-local function apply_FTS_outputs(verbose)
-    set_output(SERVO_FUNC_THROTTLE, FTS_THROTTLE_PWM)
-    set_output(SERVO_FUNC_ELEVATOR, FTS_ELEVATOR_PWM)
-    set_output(SERVO_FUNC_AILERON,  FTS_AILERON_PWM)
-    set_output(SERVO_FUNC_RUDDER,   FTS_RUDDER_PWM)
-    set_output(SERVO_FUNC_FLAP,     FTS_FLAP_PWM)
+-- =============================================================
+-- OUTPUT HELPERS
+-- =============================================================
+
+local function init_outputs()
+    for i, out in ipairs(OUTPUTS) do
+        out.chan = SRV_Channels:find_channel(out.func)
+
+        if out.chan ~= nil then
+            status(out.name .. " function " .. out.func ..
+                " found on SERVO" .. tostring(out.chan + 1))
+        else
+            local msg = out.name .. " function " .. out.func .. " not found in SERVOx_FUNCTION"
+
+            if out.required then
+                warning(msg .. " - REQUIRED")
+            else
+                warning(msg .. " - optional output skipped")
+            end
+        end
+    end
+end
+
+local function set_output_timeout(out, pwm, timeout_ms)
+    if out.chan ~= nil then
+        SRV_Channels:set_output_pwm_chan_timeout(out.chan, pwm, timeout_ms)
+    end
+end
+
+local function apply_fts_outputs(verbose)
+    for i, out in ipairs(OUTPUTS) do
+        set_output_timeout(out, out.fts_pwm, OUTPUT_TIMEOUT_MS)
+    end
 
     fts_output_count = fts_output_count + 1
 
     if verbose or fts_output_count == 1 then
-        status("FTS outputs applied:")
-        status("  Throttle func " .. SERVO_FUNC_THROTTLE .. " -> " .. FTS_THROTTLE_PWM)
-        status("  Elevator func " .. SERVO_FUNC_ELEVATOR .. " -> " .. FTS_ELEVATOR_PWM)
-        status("  Aileron  func " .. SERVO_FUNC_AILERON  .. " -> " .. FTS_AILERON_PWM)
-        status("  Rudder   func " .. SERVO_FUNC_RUDDER   .. " -> " .. FTS_RUDDER_PWM)
-        status("  Flap     func " .. SERVO_FUNC_FLAP     .. " -> " .. FTS_FLAP_PWM)
-        status("Verify actual surface directions physically.")
+        alert("*** FTS OUTPUTS APPLIED ***")
+
+        for i, out in ipairs(OUTPUTS) do
+            if out.chan ~= nil then
+                status(out.name .. " SERVO" .. tostring(out.chan + 1) ..
+                    " -> " .. tostring(out.fts_pwm))
+            end
+        end
+
+        warning("Verify: motor off, elevator nose-up, aileron right, rudder right, flap full.")
     end
 
-    if fts_output_count % 50 == 0 then
-        warning("FTS still active, outputs held.")
+    if fts_output_count % 100 == 0 then
+        warning("FTS still active; outputs are being held.")
     end
 end
 
 local function reset_outputs()
-    set_output(SERVO_FUNC_THROTTLE, RESET_THROTTLE_PWM)
-    set_output(SERVO_FUNC_ELEVATOR, RESET_ELEVATOR_PWM)
-    set_output(SERVO_FUNC_AILERON,  RESET_AILERON_PWM)
-    set_output(SERVO_FUNC_RUDDER,   RESET_RUDDER_PWM)
-    set_output(SERVO_FUNC_FLAP,     RESET_FLAP_PWM)
+    for i, out in ipairs(OUTPUTS) do
+        set_output_timeout(out, out.reset_pwm, 1000)
+    end
+
+    status("Outputs reset/neutral for ground test.")
 end
 
--- =====================================================
+-- =============================================================
 -- FTS ACTIONS
--- =====================================================
+-- =============================================================
 
-local function activate_FTS(reason)
+local function activate_fts(reason)
     if fts_triggered then
         return
     end
 
     fts_triggered = true
+    fts_reason = reason
     fts_output_count = 0
 
     alert("*** FTS ACTIVATED ***")
     alert("Reason: " .. reason)
-    status("Applying motor-off and full-control-deflection outputs.")
-    apply_FTS_outputs(true)
+
+    apply_fts_outputs(true)
 end
 
-local function reset_FTS()
+local function reset_fts()
     fts_triggered = false
-    rc_loss_elapsed_ms = 0
-    last_rc_ok = true
-    last_countdown = -1
+    fts_reason = "None"
     fts_output_count = 0
 
+    rc_loss_start_ms = nil
+    last_rc_loss_state = false
+    last_countdown_sec = -1
+
     reset_outputs()
-    status("FTS reset for ground test. Remove reset feature for flight version.")
+
+    status("FTS reset for ground test only. Remove reset feature for flight version.")
 end
 
--- =====================================================
--- CHECKS
--- =====================================================
+-- =============================================================
+-- SWITCH HELPERS
+-- =============================================================
+
+local function switch_is_high(sw)
+    if not sw then
+        return false
+    end
+
+    local pos = sw:get_aux_switch_pos()
+    return pos == 2
+end
+
+-- =============================================================
+-- TRIGGER MODULES
+-- Each check returns either nil or a trigger reason string.
+-- =============================================================
 
 local function check_manual_trigger()
+    if not ENABLE_MANUAL_TRIGGER then
+        return nil
+    end
+
     if not fts_switch then
-        return
+        return nil
     end
 
-    local pos = fts_switch:get_aux_switch_pos()
-
-    if pos == 2 then
-        activate_FTS("Manual FTS switch HIGH")
+    if switch_is_high(fts_switch) then
+        return "Manual FTS switch HIGH"
     end
+
+    return nil
 end
 
-local function check_reset_switch()
-    if not reset_switch then
-        return
+local function rc_loss_detected_now()
+    -- Method 1: no PWM detected on selected RC channel.
+    -- Works only if receiver outputs no pulses / link-lost state is exposed.
+    local pwm = rc:get_pwm(RC_MONITOR_CH)
+
+    if pwm == nil or pwm == false then
+        return true, "RC input channel " .. tostring(RC_MONITOR_CH) .. " has no PWM"
     end
 
-    local pos = reset_switch:get_aux_switch_pos()
-
-    if pos == 2 and fts_triggered then
-        reset_FTS()
+    -- Method 2: optional receiver failsafe flag switch.
+    -- Configure a receiver channel to go HIGH on receiver failsafe, then assign
+    -- its RCx_OPTION to RC_LOSS_FLAG_OPTION.
+    if rc_loss_flag_switch and switch_is_high(rc_loss_flag_switch) then
+        return true, "Receiver failsafe flag switch HIGH"
     end
+
+    return false, "RC signal present"
 end
 
-local function check_RC_loss()
-    -- Ground-test approximation only.
-    -- Some receivers still output PWM during failsafe, so verify this carefully.
-    local pwm = rc:get_pwm(1)
+local function check_rc_loss_trigger()
+    if not ENABLE_RC_LOSS_TRIGGER then
+        return nil
+    end
 
-    if not pwm or pwm == false then
-        if last_rc_ok then
-            warning("RC signal appears lost. Starting 5s countdown.")
-            last_rc_ok = false
-            rc_loss_elapsed_ms = 0
-            last_countdown = -1
+    local lost, detail = rc_loss_detected_now()
+    local tnow = now_ms()
+
+    if lost then
+        if not last_rc_loss_state then
+            warning("RC loss condition detected: " .. detail)
+            warning("Starting " .. tostring(RC_LOSS_TIMEOUT_MS / 1000) .. "s countdown.")
+            rc_loss_start_ms = tnow
+            last_countdown_sec = -1
         end
 
-        rc_loss_elapsed_ms = rc_loss_elapsed_ms + UPDATE_RATE_MS
+        last_rc_loss_state = true
 
-        local remaining_ms = RC_LOSS_TIMEOUT_MS - rc_loss_elapsed_ms
+        local elapsed_ms = tnow - rc_loss_start_ms
+        local remaining_ms = RC_LOSS_TIMEOUT_MS - elapsed_ms
+
         if remaining_ms < 0 then
             remaining_ms = 0
         end
 
-        local remaining_sec = math.floor((remaining_ms + 999) / 1000)
+        local remaining_sec = math.ceil(remaining_ms / 1000)
 
-        if remaining_sec ~= last_countdown then
-            last_countdown = remaining_sec
+        if remaining_sec ~= last_countdown_sec then
+            last_countdown_sec = remaining_sec
+
             if remaining_sec > 0 then
-                warning("RC loss countdown: " .. remaining_sec .. "s remaining")
+                warning("RC loss countdown: " .. tostring(remaining_sec) .. "s remaining")
             end
         end
 
-        if rc_loss_elapsed_ms >= RC_LOSS_TIMEOUT_MS then
-            activate_FTS("RC signal loss > 5 seconds")
+        if elapsed_ms >= RC_LOSS_TIMEOUT_MS then
+            return "RC signal loss > 5 seconds"
         end
     else
-        if not last_rc_ok then
+        if last_rc_loss_state then
             status("RC signal restored before timeout.")
         end
 
-        last_rc_ok = true
-        rc_loss_elapsed_ms = 0
-        last_countdown = -1
+        last_rc_loss_state = false
+        rc_loss_start_ms = nil
+        last_countdown_sec = -1
     end
+
+    return nil
 end
 
-local function check_geofence()
-    -- This depends on whether your firmware exposes the fence binding to Lua.
-    -- Still configure ArduPilot geofence/failsafe parameters separately.
-    if not fence then
-        return
+local function check_geofence_trigger()
+    if not ENABLE_GEOFENCE then
+        return nil
+    end
+
+    -- Future module.
+    -- Keep ArduPilot fence parameters configured separately.
+    -- This only works if your firmware exposes the fence Lua binding.
+    if not fence or not fence.get_breaches then
+        return nil
     end
 
     local breaches = fence:get_breaches()
 
     if breaches and breaches > 0 then
-        activate_FTS("Geofence breach, bitmask = " .. breaches)
+        return "Geofence breach, bitmask = " .. tostring(breaches)
+    end
+
+    return nil
+end
+
+local function check_reset_switch()
+    if not ENABLE_RESET_SWITCH then
+        return
+    end
+
+    if not reset_switch then
+        return
+    end
+
+    if fts_triggered and switch_is_high(reset_switch) then
+        if fts_switch and switch_is_high(fts_switch) then
+            warning("Lower manual FTS switch before reset.")
+            return
+        end
+
+        reset_fts()
     end
 end
 
--- =====================================================
+-- =============================================================
 -- MAIN LOOP
--- =====================================================
+-- =============================================================
 
 function update()
     if fts_triggered then
-        apply_FTS_outputs(false)
+        apply_fts_outputs(false)
         check_reset_switch()
-    else
-        check_manual_trigger()
-        check_RC_loss()
-        check_geofence()
-        check_reset_switch()
+        return update, UPDATE_RATE_MS
     end
+
+    local reason = nil
+
+    reason = check_manual_trigger()
+    if reason then
+        activate_fts(reason)
+        return update, UPDATE_RATE_MS
+    end
+
+    reason = check_rc_loss_trigger()
+    if reason then
+        activate_fts(reason)
+        return update, UPDATE_RATE_MS
+    end
+
+    reason = check_geofence_trigger()
+    if reason then
+        activate_fts(reason)
+        return update, UPDATE_RATE_MS
+    end
+
+    check_reset_switch()
 
     return update, UPDATE_RATE_MS
 end
 
--- =====================================================
+-- =============================================================
 -- STARTUP
--- =====================================================
+-- =============================================================
 
-status("=== FTS GROUND TEST SCRIPT LOADED ===")
-status("GROUND TEST ONLY. Props must be removed.")
+status("=== MODULAR FTS GROUND TEST SCRIPT LOADED ===")
+status("GROUND TEST ONLY. Props removed. Motor safety link removed.")
+
+init_outputs()
 
 fts_switch = rc:find_channel_for_option(FTS_SWITCH_OPTION)
 if fts_switch then
-    status("FTS trigger switch found, option " .. FTS_SWITCH_OPTION)
+    status("Manual FTS switch found: RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
 else
-    warning("FTS trigger switch not found. Set RCx_OPTION = " .. FTS_SWITCH_OPTION)
+    warning("Manual FTS switch not found. Set RCx_OPTION = " .. tostring(FTS_SWITCH_OPTION))
 end
 
 reset_switch = rc:find_channel_for_option(RESET_SWITCH_OPTION)
 if reset_switch then
-    status("Reset switch found, option " .. RESET_SWITCH_OPTION)
+    status("Ground-test reset switch found: RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION))
 else
     status("No reset switch found. Reboot to reset after FTS trigger.")
 end
 
+if RC_LOSS_FLAG_OPTION ~= nil then
+    rc_loss_flag_switch = rc:find_channel_for_option(RC_LOSS_FLAG_OPTION)
+
+    if rc_loss_flag_switch then
+        status("RC-loss flag switch found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
+    else
+        warning("RC-loss flag switch not found: RCx_OPTION = " .. tostring(RC_LOSS_FLAG_OPTION))
+    end
+else
+    status("No receiver failsafe flag switch configured. Using no-PWM RC loss check only.")
+end
+
 reset_outputs()
 
-status("Initial outputs set to reset/neutral values.")
 status("Check Mission Planner Servo Output tab.")
-status("Flip FTS switch HIGH to test.")
+status("FTS switch HIGH should activate FTS immediately.")
+status("Radio off should start 5s RC-loss countdown only if receiver exposes loss.")
 
 return update, UPDATE_RATE_MS
