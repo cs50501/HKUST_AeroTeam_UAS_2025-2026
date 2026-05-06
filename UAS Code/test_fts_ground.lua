@@ -3,6 +3,8 @@
 -- Ground test only. Props removed. Motor safety link removed.
 -- =============================================================
 
+gcs:send_text(0, "FTS FILE STARTED")
+
 -- =============================================================
 -- CONFIG
 -- =============================================================
@@ -20,8 +22,9 @@ local SERVO_FUNC_RUDDER   = 21
 
 -- RC auxiliary switch options.
 -- If pump uses Scripting1 = 300, use Scripting2 = 301 for FTS.
-local FTS_SWITCH_OPTION      = 301     -- Scripting2, e.g. set RC7_OPTION = 301
-local RESET_SWITCH_OPTION    = 302     -- Scripting3, ground-test reset only
+-- Reset uses Scripting3 = 302.
+local FTS_SWITCH_OPTION      = 301     -- Scripting2, e.g. RC7_OPTION = 301
+local RESET_SWITCH_OPTION    = 302     -- Scripting3, e.g. RC8_OPTION = 302
 
 -- Optional receiver failsafe flag switch.
 -- Leave nil for now unless you configure a receiver channel to go HIGH on radio loss.
@@ -37,6 +40,7 @@ local RC_LOSS_TIMEOUT_MS     = 5000
 -- Script timing.
 local UPDATE_RATE_MS         = 50
 local OUTPUT_TIMEOUT_MS      = 200     -- must be longer than UPDATE_RATE_MS
+local STARTUP_GRACE_MS       = 10000   -- ignore RC-loss check for first 10s after script starts
 
 -- Enable/disable trigger modules.
 local ENABLE_MANUAL_TRIGGER  = true
@@ -103,6 +107,9 @@ local last_rc_loss_state = false
 local last_countdown_sec = -1
 local fts_output_count = 0
 
+local script_start_ms = 0
+local rc_seen_once = false
+
 -- =============================================================
 -- LOGGING
 -- =============================================================
@@ -119,23 +126,57 @@ local function alert(msg)
     gcs:send_text(0, "FTS TEST ALERT: " .. msg)
 end
 
+-- =============================================================
+-- TIME HELPER
+-- Safer than directly using millis():tofloat()
+-- =============================================================
+
 local function now_ms()
-    return millis():tofloat()
+    local ok_float, value_float = pcall(function()
+        return millis():tofloat()
+    end)
+
+    if ok_float and value_float ~= nil then
+        return value_float
+    end
+
+    local ok_int, value_int = pcall(function()
+        return millis():toint()
+    end)
+
+    if ok_int and value_int ~= nil then
+        return value_int
+    end
+
+    local t = millis()
+
+    if type(t) == "number" then
+        return t
+    end
+
+    return 0
 end
+
+script_start_ms = now_ms()
 
 -- =============================================================
 -- OUTPUT HELPERS
 -- =============================================================
 
+local function channel_valid(ch)
+    return ch ~= nil and ch ~= false
+end
+
 local function init_outputs()
     for i, out in ipairs(OUTPUTS) do
         out.chan = SRV_Channels:find_channel(out.func)
 
-        if out.chan ~= nil then
-            status(out.name .. " function " .. out.func ..
+        if channel_valid(out.chan) then
+            status(out.name .. " function " .. tostring(out.func) ..
                 " found on SERVO" .. tostring(out.chan + 1))
         else
-            local msg = out.name .. " function " .. out.func .. " not found in SERVOx_FUNCTION"
+            local msg = out.name .. " function " .. tostring(out.func) ..
+                " not found in SERVOx_FUNCTION"
 
             if out.required then
                 warning(msg .. " - REQUIRED")
@@ -147,7 +188,7 @@ local function init_outputs()
 end
 
 local function set_output_timeout(out, pwm, timeout_ms)
-    if out.chan ~= nil then
+    if channel_valid(out.chan) then
         SRV_Channels:set_output_pwm_chan_timeout(out.chan, pwm, timeout_ms)
     end
 end
@@ -163,7 +204,7 @@ local function apply_fts_outputs(verbose)
         alert("*** FTS OUTPUTS APPLIED ***")
 
         for i, out in ipairs(OUTPUTS) do
-            if out.chan ~= nil then
+            if channel_valid(out.chan) then
                 status(out.name .. " SERVO" .. tostring(out.chan + 1) ..
                     " -> " .. tostring(out.fts_pwm))
             end
@@ -253,22 +294,33 @@ local function check_manual_trigger()
 end
 
 local function rc_loss_detected_now()
-    -- Method 1: no PWM detected on selected RC channel.
-    -- Works only if receiver outputs no pulses / link-lost state is exposed.
+    -- Do not check RC loss immediately after boot.
+    -- Receiver / RC input may need a few seconds to initialize.
+    if now_ms() - script_start_ms < STARTUP_GRACE_MS then
+        return false, "startup grace period"
+    end
+
     local pwm = rc:get_pwm(RC_MONITOR_CH)
 
-    if pwm == nil or pwm == false then
-        return true, "RC input channel " .. tostring(RC_MONITOR_CH) .. " has no PWM"
+    -- If PWM is present, mark that RC has been seen at least once.
+    if pwm ~= nil and pwm ~= false then
+        rc_seen_once = true
+
+        -- Optional receiver failsafe flag switch.
+        if rc_loss_flag_switch and switch_is_high(rc_loss_flag_switch) then
+            return true, "Receiver failsafe flag switch HIGH"
+        end
+
+        return false, "RC signal present"
     end
 
-    -- Method 2: optional receiver failsafe flag switch.
-    -- Configure a receiver channel to go HIGH on receiver failsafe, then assign
-    -- its RCx_OPTION to RC_LOSS_FLAG_OPTION.
-    if rc_loss_flag_switch and switch_is_high(rc_loss_flag_switch) then
-        return true, "Receiver failsafe flag switch HIGH"
+    -- If RC has never been seen after boot, do not trigger FTS yet.
+    -- This avoids instant FTS just because receiver was not ready.
+    if not rc_seen_once then
+        return false, "RC not seen yet after boot"
     end
 
-    return false, "RC signal present"
+    return true, "RC input channel " .. tostring(RC_MONITOR_CH) .. " has no PWM"
 end
 
 local function check_rc_loss_trigger()
@@ -288,6 +340,10 @@ local function check_rc_loss_trigger()
         end
 
         last_rc_loss_state = true
+
+        if rc_loss_start_ms == nil then
+            rc_loss_start_ms = tnow
+        end
 
         local elapsed_ms = tnow - rc_loss_start_ms
         local remaining_ms = RC_LOSS_TIMEOUT_MS - elapsed_ms
@@ -330,11 +386,17 @@ local function check_geofence_trigger()
     -- Future module.
     -- Keep ArduPilot fence parameters configured separately.
     -- This only works if your firmware exposes the fence Lua binding.
-    if not fence or not fence.get_breaches then
+    if not fence then
         return nil
     end
 
-    local breaches = fence:get_breaches()
+    local ok, breaches = pcall(function()
+        return fence:get_breaches()
+    end)
+
+    if not ok then
+        return nil
+    end
 
     if breaches and breaches > 0 then
         return "Geofence breach, bitmask = " .. tostring(breaches)
@@ -402,8 +464,8 @@ end
 -- STARTUP
 -- =============================================================
 
-status("=== MODULAR FTS GROUND TEST SCRIPT LOADED ===")
-status("GROUND TEST ONLY. Props removed. Motor safety link removed.")
+alert("=== MODULAR FTS GROUND TEST SCRIPT LOADED ===")
+alert("GROUND TEST ONLY. Props removed. Motor safety link removed.")
 
 init_outputs()
 
@@ -418,7 +480,8 @@ reset_switch = rc:find_channel_for_option(RESET_SWITCH_OPTION)
 if reset_switch then
     status("Ground-test reset switch found: RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION))
 else
-    status("No reset switch found. Reboot to reset after FTS trigger.")
+    status("No reset switch found. Set RCx_OPTION = " .. tostring(RESET_SWITCH_OPTION) ..
+        " or reboot to reset after FTS trigger.")
 end
 
 if RC_LOSS_FLAG_OPTION ~= nil then
@@ -437,6 +500,6 @@ reset_outputs()
 
 status("Check Mission Planner Servo Output tab.")
 status("FTS switch HIGH should activate FTS immediately.")
-status("Radio off should start 5s RC-loss countdown only if receiver exposes loss.")
+status("Radio off should start 5s RC-loss countdown only after RC has been seen once.")
 
 return update, UPDATE_RATE_MS
