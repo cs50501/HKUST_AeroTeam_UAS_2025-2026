@@ -3,36 +3,18 @@
 -- =============================================================
 --
 -- PURPOSE:
---   Full competition-ready logic: pump activates ONLY when BOTH
---   conditions are true at the same time:
---     1. Aircraft is navigating toward the designated spray waypoint
---     2. Aircraft is above the minimum altitude threshold
+--   Pump activates ONLY when BOTH conditions are true:
+--     1. Autopilot navigating toward PUMP_START_WAYPOINT
+--     2. Altitude is BELOW ALT_THRESHOLD_M
 --
---   Pump DEACTIVATES when EITHER condition is no longer met:
+--   Pump deactivates when EITHER condition is no longer met:
 --     - Autopilot advances past the spray waypoint, OR
---     - Aircraft drops below the low-altitude cutoff threshold
+--     - Aircraft rises above ALT_THRESHOLD_M
 --
--- MISSION LOGIC SUMMARY:
---
---   WP index == PUMP_START_WAYPOINT  AND  altitude > ALT_ON_M
---     → pump ON
---
---   WP index >= PUMP_STOP_WAYPOINT
---     → pump OFF  (moved past spray zone)
---
---   altitude < ALT_OFF_M  (while pump is on)
---     → pump OFF  (dropped too low — safety cutoff)
---
--- ALTITUDE THRESHOLDS (edit to match your test/mission):
---   Real competition : ALT_ON_M = 6.0, ALT_OFF_M = 3.0
---   Ground test      : ALT_ON_M = 1.5, ALT_OFF_M = 0.75
---
--- HOW TO TEST:
---   1. Plan a simple AUTO mission in Mission Planner
---      (see waypoint index guide in TEST 2 header above)
---   2. Arm in AUTO mode
---   3. Script will show you altitude and WP index in Messages tab
---   4. Pump only activates when BOTH conditions are satisfied
+-- BEHAVIOR:
+--   WP == PUMP_START_WAYPOINT  AND  alt < ALT_THRESHOLD_M → pump ON
+--   WP >= PUMP_STOP_WAYPOINT                              → pump OFF
+--   alt > ALT_THRESHOLD_M  (while pump is on)             → pump OFF
 --
 -- SETUP (Mission Planner):
 --   SCR_ENABLE = 1
@@ -50,21 +32,17 @@ local PUMP_SERVO_FUNCTION = 94
 local PUMP_OFF_PWM = 1500
 local PUMP_ON_PWM  = 2000
 
--- ---- WAYPOINT SETTINGS ----
--- Waypoint index at which pump should START (from Mission Planner WP list)
+-- Waypoint indices (left column in Mission Planner)
 local PUMP_START_WAYPOINT = 3
-
--- Waypoint index at which pump should STOP
 local PUMP_STOP_WAYPOINT  = 5
 
--- ---- ALTITUDE SETTINGS ----
--- Altitude thresholds in metres above home.
--- For GROUND TESTING: use 1.5 / 0.75
--- For REAL FLIGHT:    change to 6.0 / 3.0
-local ALT_ON_M  = 1.5    -- pump activates above this altitude
-local ALT_OFF_M = 0.75   -- pump deactivates below this altitude (safety cutoff)
+-- Single altitude threshold in metres above home.
+-- Below this → pump allowed ON. Above this → pump OFF.
+-- For ground test : 0.75
+-- For real flight : 6.0
+local ALT_THRESHOLD_M = 0.75
 
-local UPDATE_RATE_MS = 100   -- 10 Hz loop
+local UPDATE_RATE_MS = 100
 
 -- =====================================================
 -- STATE
@@ -86,7 +64,6 @@ local function warning(msg)
     gcs:send_text(2, "WP+ALT WARN: " .. msg)
 end
 
--- Returns altitude above home in metres, or nil if AHRS not ready.
 local function get_alt_m()
     local pos  = ahrs:get_position()
     local home = ahrs:get_home()
@@ -115,14 +92,10 @@ end
 -- =====================================================
 
 function update()
-
-    -- Read current waypoint index
     local wp_index = mission:get_current_nav_index()
+    local alt      = get_alt_m()
 
-    -- Read altitude above home
-    local alt = get_alt_m()
-
-    -- ---- Safety fallbacks ----
+    -- Safety fallbacks
     if not wp_index then
         if pump_active then
             warning("No active mission — forcing pump OFF")
@@ -139,14 +112,13 @@ function update()
         return update, UPDATE_RATE_MS
     end
 
-    -- ---- Log WP changes to GCS ----
+    -- Log WP transitions
     if wp_index ~= last_wp_index then
-        status("Navigating to WP " .. wp_index ..
-               string.format(" | Alt: %.2f m", alt))
+        status(string.format("WP → %d | Alt: %.2f m", wp_index, alt))
         last_wp_index = wp_index
     end
 
-    -- ---- Log altitude changes to GCS (changes of >=0.1 m) ----
+    -- Log altitude changes of >= 0.1 m
     local rounded = math.floor(alt * 10 + 0.5) / 10
     if math.abs(rounded - last_alt_log) >= 0.1 then
         status(string.format("WP: %d | Alt: %.2f m | Pump: %s",
@@ -154,37 +126,23 @@ function update()
         last_alt_log = rounded
     end
 
-    -- ---- Combined condition logic ----
+    -- Both conditions must be true to turn ON
+    local at_start_wp  = (wp_index == PUMP_START_WAYPOINT)
+    local below_thresh = (alt < ALT_THRESHOLD_M)
 
-    -- CONDITION: pump should be ON
-    --   Navigating toward the spray waypoint AND altitude is sufficient
-    local should_be_on = (wp_index == PUMP_START_WAYPOINT) and (alt > ALT_ON_M)
+    if (not pump_active) and at_start_wp and below_thresh then
+        pump_on(string.format("WP %d and alt %.2f m < %.2f m",
+                wp_index, alt, ALT_THRESHOLD_M))
 
-    -- CONDITION: force OFF — moved past spray zone
-    local past_stop_wp = (wp_index >= PUMP_STOP_WAYPOINT)
+    elseif pump_active and (wp_index >= PUMP_STOP_WAYPOINT) then
+        pump_off("reached stop WP " .. wp_index)
 
-    -- CONDITION: force OFF — altitude safety cutoff (lost height mid-spray)
-    local too_low = (alt < ALT_OFF_M)
+    elseif pump_active and (alt > ALT_THRESHOLD_M) then
+        pump_off(string.format("altitude %.2f m above threshold %.2f m",
+                 alt, ALT_THRESHOLD_M))
 
-    if should_be_on and not pump_active then
-        -- Both conditions met and pump is off → turn it on
-        pump_on(string.format("WP %d and alt %.2f m > %.1f m",
-                wp_index, alt, ALT_ON_M))
-
-    elseif pump_active and past_stop_wp then
-        -- Pump is on but we've moved past the stop waypoint → turn off
-        pump_off("reached WP " .. wp_index .. " (stop WP was " ..
-                 PUMP_STOP_WAYPOINT .. ")")
-
-    elseif pump_active and too_low then
-        -- Pump is on but aircraft dropped too low → safety cutoff
-        pump_off(string.format("altitude %.2f m below cutoff %.1f m",
-                 alt, ALT_OFF_M))
-
-    elseif pump_active and (wp_index ~= PUMP_START_WAYPOINT) then
-        -- Pump is on but we're no longer at the start WP (e.g. went backwards)
-        pump_off("WP index changed away from start WP " ..
-                 PUMP_START_WAYPOINT)
+    elseif pump_active and not at_start_wp then
+        pump_off("WP changed away from start WP " .. PUMP_START_WAYPOINT)
     end
 
     return update, UPDATE_RATE_MS
@@ -198,13 +156,13 @@ SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
 pump_active = false
 
 status("=== TEST 3: WAYPOINT + ALTITUDE PUMP TEST LOADED ===")
-status("Servo function     : " .. PUMP_SERVO_FUNCTION)
-status("PWM OFF            : " .. PUMP_OFF_PWM)
-status("PWM ON             : " .. PUMP_ON_PWM)
+status("Servo function : " .. PUMP_SERVO_FUNCTION)
+status("PWM OFF        : " .. PUMP_OFF_PWM)
+status("PWM ON         : " .. PUMP_ON_PWM)
 status("Pump ON  : WP == " .. PUMP_START_WAYPOINT ..
-       "  AND  alt > " .. ALT_ON_M .. " m")
+       "  AND  alt < " .. ALT_THRESHOLD_M .. " m")
 status("Pump OFF : WP >= " .. PUMP_STOP_WAYPOINT ..
-       "  OR  alt < " .. ALT_OFF_M .. " m")
+       "  OR  alt > " .. ALT_THRESHOLD_M .. " m")
 status("Arm in AUTO mode and fly mission to test")
 
 return update, UPDATE_RATE_MS
