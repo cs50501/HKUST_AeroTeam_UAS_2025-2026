@@ -3,41 +3,32 @@
 -- =============================================================
 --
 -- PURPOSE:
---   Tests pump activation based ONLY on which mission waypoint
---   the aircraft is currently targeting. No altitude check.
---   Used to verify waypoint detection logic before combining
---   with altitude in the final script.
+--   Tests pump activation based ONLY on mission waypoint index.
+--   No altitude check. Use to verify waypoint detection logic.
 --
 -- BEHAVIOR:
---   Aircraft reaches PUMP_START_WAYPOINT index → pump TURNS ON
---   Aircraft reaches PUMP_STOP_WAYPOINT  index → pump TURNS OFF
---   (Uses mission:get_current_nav_index() to read the active waypoint)
+--   Autopilot navigating toward PUMP_START_WAYPOINT → pump ON
+--   Autopilot navigating toward PUMP_STOP_WAYPOINT  → pump OFF
 --
--- HOW TO PLAN YOUR MISSION IN MISSION PLANNER:
---   Set up a simple AUTO mission like this:
---     WP 0: Home (auto-created)
---     WP 1: Takeoff
---     WP 2: First navigation waypoint (fly here)
---     WP 3: PUMP START WAYPOINT  ← set PUMP_START_WAYPOINT = 3
---     WP 4: Fly-over waypoint
---     WP 5: PUMP STOP WAYPOINT   ← set PUMP_STOP_WAYPOINT  = 5
---     WP 6: Return / land
---
---   When the autopilot begins navigating TOWARD WP 3,
---   get_current_nav_index() returns 3 and pump turns ON.
---   When it begins navigating TOWARD WP 5, pump turns OFF.
---
--- HOW TO TEST WITHOUT FLYING:
---   1. Upload the mission to Mission Planner as normal
---   2. Arm in AUTO mode (or use MP's simulation feature)
---   3. Manually advance waypoints using MP's "Set WP" feature
---      OR use a DO_JUMP to cycle through waypoints on the ground
---   4. Watch pump respond to waypoint index changes
+-- HOW TO TEST (ground, no flying):
+--   1. Upload a simple AUTO mission in Mission Planner
+--   2. Arm in AUTO mode
+--   3. Right-click WP 3 → "Set WP" → pump turns ON
+--   4. Right-click WP 5 → "Set WP" → pump turns OFF
 --
 -- SETUP (Mission Planner):
 --   SCR_ENABLE = 1
 --   SERVOx_FUNCTION = 94  (on the pin your pump ESC is wired to)
 --   SERVOx_MIN = 1000, SERVOx_MAX = 2000, SERVOx_TRIM = 1500
+--
+-- MISSION LAYOUT EXAMPLE:
+--   WP 0: Home
+--   WP 1: TAKEOFF
+--   WP 2: Waypoint (ingress)
+--   WP 3: Waypoint ← PUMP_START_WAYPOINT = 3
+--   WP 4: Waypoint (mid-route)
+--   WP 5: Waypoint ← PUMP_STOP_WAYPOINT  = 5
+--   WP 6: RTL
 --
 -- =============================================================
 
@@ -50,25 +41,20 @@ local PUMP_SERVO_FUNCTION = 94
 local PUMP_OFF_PWM = 1500
 local PUMP_ON_PWM  = 2000
 
--- The waypoint index at which the pump should START.
--- This is the mission item index shown in Mission Planner's
--- waypoint list (column on the far left, starting from 0).
--- Set this to whichever WP index is your spray/drop waypoint.
+-- Waypoint index where pump turns ON (left column in Mission Planner)
 local PUMP_START_WAYPOINT = 3
 
--- The waypoint index at which the pump should STOP.
--- The pump will turn OFF when the autopilot begins navigating
--- toward this waypoint (i.e. it has passed the start WP).
+-- Waypoint index where pump turns OFF
 local PUMP_STOP_WAYPOINT  = 5
 
-local UPDATE_RATE_MS = 100   -- 10 Hz loop
+local UPDATE_RATE_MS = 100
 
 -- =====================================================
 -- STATE
 -- =====================================================
 
 local pump_active   = false
-local last_wp_index = -1   -- track last WP index to log changes only
+local last_wp_index = -1
 
 -- =====================================================
 -- HELPERS
@@ -100,21 +86,12 @@ end
 
 -- =====================================================
 -- MAIN UPDATE LOOP
---
--- mission:get_current_nav_index() returns the index of the
--- waypoint the autopilot is CURRENTLY NAVIGATING TOWARD.
--- It updates as soon as ArduPlane advances to the next WP.
--- SOURCE: github.com/ArduPilot/ardupilot (applets/advance-wp.lua)
 -- =====================================================
 
 function update()
-
-    -- get_current_nav_index() returns nil if no mission is loaded
-    -- or if the vehicle is not in AUTO mode
     local wp_index = mission:get_current_nav_index()
 
     if not wp_index then
-        -- No mission loaded or not in AUTO mode yet
         if pump_active then
             warning("No active mission — forcing pump OFF")
             SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
@@ -123,21 +100,16 @@ function update()
         return update, UPDATE_RATE_MS
     end
 
-    -- Log waypoint changes to GCS (only when WP index changes)
+    -- Log waypoint changes to GCS
     if wp_index ~= last_wp_index then
         status("Navigating to waypoint " .. wp_index)
         last_wp_index = wp_index
     end
 
-    -- Pump ON when autopilot is navigating toward PUMP_START_WAYPOINT
     if wp_index == PUMP_START_WAYPOINT and not pump_active then
         pump_on()
-
-    -- Pump OFF when autopilot advances to PUMP_STOP_WAYPOINT or beyond
     elseif wp_index >= PUMP_STOP_WAYPOINT and pump_active then
         pump_off()
-
-    -- Safety: also turn pump off if somehow we go back before start WP
     elseif wp_index < PUMP_START_WAYPOINT and pump_active then
         warning("WP index before start WP — forcing pump OFF")
         pump_off()
@@ -159,6 +131,6 @@ status("PWM OFF             : " .. PUMP_OFF_PWM)
 status("PWM ON              : " .. PUMP_ON_PWM)
 status("Pump ON  at WP index: " .. PUMP_START_WAYPOINT)
 status("Pump OFF at WP index: " .. PUMP_STOP_WAYPOINT)
-status("Arm in AUTO mode and advance waypoints to test")
+status("Arm in AUTO mode and use Set WP to test")
 
 return update, UPDATE_RATE_MS
