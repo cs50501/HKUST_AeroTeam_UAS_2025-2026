@@ -1,34 +1,16 @@
--- LIDAR PUMP TEST - ArduPlane Lua
--- Uses official rangefinder Lua functions:
--- has_data_orient(25)
--- distance_orient(25)  -- metres
-
 local PUMP_SERVO_FUNCTION = 94
-
 local PUMP_OFF_PWM = 1500
 local PUMP_ON_PWM  = 2000
 
 local RANGEFINDER_DOWN = 25
-local ALT_THRESHOLD_M = 0.75
-
+local ALT_THRESHOLD_CM = 75
 local UPDATE_RATE_MS = 500
 
 local pump_active = false
 local last_state = -1
-local loop_count = 0
 
 local function status(msg)
-    gcs:send_text(0, "LIDAR PUMP: " .. msg)
-end
-
-local function pump_on()
-    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_ON_PWM)
-    pump_active = true
-end
-
-local function pump_off()
-    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
-    pump_active = false
+    gcs:send_text(5, "LIDAR PUMP: " .. msg)
 end
 
 local function set_state(state, msg)
@@ -38,51 +20,59 @@ local function set_state(state, msg)
     end
 end
 
+local function set_pump(pwm)
+    local ok = pcall(function()
+        SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, pwm)
+    end)
+
+    if not ok then
+        status("SRV output failed")
+        return false
+    end
+
+    return true
+end
+
 function update()
-    loop_count = loop_count + 1
+    local ok_has, has_data = pcall(function()
+        return rangefinder:has_data_orient(RANGEFINDER_DOWN)
+    end)
 
-    -- print heartbeat every 5 seconds so you know script is alive
-    if loop_count % 10 == 0 then
-        status("script running")
-    end
-
-    local sensor_count = rangefinder:num_sensors()
-
-    if sensor_count == 0 then
-        pump_off()
-        set_state(10, "No rangefinder sensor found")
+    if not ok_has or not has_data then
+        set_pump(PUMP_OFF_PWM)
+        pump_active = false
+        set_state(10, "No LiDAR data")
         return update, UPDATE_RATE_MS
     end
 
-    if not rangefinder:has_data_orient(RANGEFINDER_DOWN) then
-        pump_off()
-        set_state(11, "No DOWNWARD rangefinder data. Check RNGFND1_ORIENT = 25")
+    local ok_dist, dist_cm = pcall(function()
+        return rangefinder:distance_cm_orient(RANGEFINDER_DOWN)
+    end)
+
+    if not ok_dist or dist_cm == nil or dist_cm <= 0 then
+        set_pump(PUMP_OFF_PWM)
+        pump_active = false
+        set_state(11, "Invalid LiDAR distance")
         return update, UPDATE_RATE_MS
     end
 
-    local alt_m = rangefinder:distance_orient(RANGEFINDER_DOWN)
-
-    if alt_m == nil or alt_m <= 0 then
-        pump_off()
-        set_state(12, "Invalid LiDAR distance")
-        return update, UPDATE_RATE_MS
-    end
-
-    if alt_m < ALT_THRESHOLD_M then
-        pump_on()
-        set_state(1, string.format("LiDAR %.2f m < %.2f m: Pump ON", alt_m, ALT_THRESHOLD_M))
-    else
-        pump_off()
-        set_state(2, string.format("LiDAR %.2f m > %.2f m: Pump OFF", alt_m, ALT_THRESHOLD_M))
+    if dist_cm < ALT_THRESHOLD_CM and not pump_active then
+        if set_pump(PUMP_ON_PWM) then
+            pump_active = true
+            set_state(1, "Pump ON, LiDAR = " .. dist_cm .. " cm")
+        end
+    elseif dist_cm > ALT_THRESHOLD_CM and pump_active then
+        if set_pump(PUMP_OFF_PWM) then
+            pump_active = false
+            set_state(2, "Pump OFF, LiDAR = " .. dist_cm .. " cm")
+        end
     end
 
     return update, UPDATE_RATE_MS
 end
 
 status("SCRIPT LOADED")
-status("Using distance_orient(25), not distance_cm_orient")
-status("Pump ON below " .. ALT_THRESHOLD_M .. " m")
-
-pump_off()
+status("No startup pump command used")
+status("Pump ON below 75 cm")
 
 return update, UPDATE_RATE_MS
