@@ -1,78 +1,24 @@
-local PUMP_SERVO_FUNCTION = 94
-local PUMP_OFF_PWM = 1500
-local PUMP_ON_PWM  = 2000
+local PUMP_FUNCTION = 94
+local PUMP_OFF = 1500
+local PUMP_ON = 2000
 
-local RANGEFINDER_DOWN = 25
-local ALT_THRESHOLD_CM = 75
-local UPDATE_RATE_MS = 500
-
-local pump_active = false
-local last_state = -1
-
-local function status(msg)
-    gcs:send_text(5, "LIDAR PUMP: " .. msg)
-end
-
-local function set_state(state, msg)
-    if state ~= last_state then
-        last_state = state
-        status(msg)
-    end
-end
-
-local function set_pump(pwm)
-    local ok = pcall(function()
-        SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, pwm)
-    end)
-
-    if not ok then
-        status("SRV output failed")
-        return false
-    end
-
-    return true
-end
+local THRESHOLD_CM = 75
+local UPDATE_MS = 500
 
 function update()
-    local ok_has, has_data = pcall(function()
-        return rangefinder:has_data_orient(RANGEFINDER_DOWN)
-    end)
+    local dist_cm = rangefinder:distance_cm_orient(25)
 
-    if not ok_has or not has_data then
-        set_pump(PUMP_OFF_PWM)
-        pump_active = false
-        set_state(10, "No LiDAR data")
-        return update, UPDATE_RATE_MS
+    if dist_cm and dist_cm > 0 and dist_cm < THRESHOLD_CM then
+        SRV_Channels:set_output_pwm(PUMP_FUNCTION, PUMP_ON)
+        gcs:send_text(5, "PUMP ON: " .. dist_cm .. " cm")
+    else
+        SRV_Channels:set_output_pwm(PUMP_FUNCTION, PUMP_OFF)
+        gcs:send_text(5, "PUMP OFF: " .. tostring(dist_cm) .. " cm")
     end
 
-    local ok_dist, dist_cm = pcall(function()
-        return rangefinder:distance_cm_orient(RANGEFINDER_DOWN)
-    end)
-
-    if not ok_dist or dist_cm == nil or dist_cm <= 0 then
-        set_pump(PUMP_OFF_PWM)
-        pump_active = false
-        set_state(11, "Invalid LiDAR distance")
-        return update, UPDATE_RATE_MS
-    end
-
-    if dist_cm < ALT_THRESHOLD_CM and not pump_active then
-        if set_pump(PUMP_ON_PWM) then
-            pump_active = true
-            set_state(1, "Pump ON, LiDAR = " .. dist_cm .. " cm")
-        end
-    elseif dist_cm > ALT_THRESHOLD_CM and pump_active then
-        if set_pump(PUMP_OFF_PWM) then
-            pump_active = false
-            set_state(2, "Pump OFF, LiDAR = " .. dist_cm .. " cm")
-        end
-    end
-
-    return update, UPDATE_RATE_MS
+    return update, UPDATE_MS
 end
 
-status("SCRIPT LOADED")
-status("No startup pump command used")
-status("Pump ON below 75 cm")
+gcs:send_text(5, "LiDAR pump script loaded")
 
-return update, UPDATE_RATE_MS
+return update, UPDATE_MS
