@@ -1,0 +1,141 @@
+-- =============================================================
+-- TEST 1: ALTITUDE-ONLY PUMP TEST
+-- =============================================================
+--
+-- PURPOSE:
+--   Tests pump activation based ONLY on altitude above home.
+--   No waypoints needed. Works on the ground by lifting the aircraft.
+--
+-- BEHAVIOR:
+--   Altitude > 1.5 m above home  → pump TURNS ON
+--   Altitude < 0.75 m above home → pump TURNS OFF
+--   (0.75 m – 1.5 m band = hysteresis; pump holds current state)
+--
+--   Mirrors the real competition rule (>6 m ON, <3 m OFF) but at
+--   safe ground-test heights.
+--
+-- HOW TO TEST:
+--   1. Set params below, upload, reboot FC
+--   2. Open Mission Planner → Messages tab
+--   3. Lift aircraft above 1.5 m → pump turns ON
+--   4. Lower aircraft below 0.75 m → pump turns OFF
+--   5. Repeat as needed
+--
+-- SETUP (Mission Planner):
+--   SCR_ENABLE = 1
+--   SERVOx_FUNCTION = 94  (on the pin your pump ESC is wired to)
+--   SERVOx_MIN = 1000, SERVOx_MAX = 2000, SERVOx_TRIM = 1500
+--
+-- =============================================================
+
+-- =====================================================
+-- CONFIGURATION — EDIT THESE TO MATCH YOUR HARDWARE
+-- =====================================================
+
+local PUMP_SERVO_FUNCTION = 94    -- Script Out 1; matches SERVOx_FUNCTION = 94
+
+-- Servo-type ESC PWM range: 1500 = stopped, 2000 = full power
+-- Do NOT go below 1500 — ESC will fault
+local PUMP_OFF_PWM = 1500
+local PUMP_ON_PWM  = 2000
+
+-- Altitude thresholds in METRES above home (set at boot = ground level)
+local ALT_ON_M  = 1.5    -- pump turns ON  when above this
+local ALT_OFF_M = 0.75   -- pump turns OFF when below this
+
+local UPDATE_RATE_MS = 100   -- 10 Hz loop
+
+-- =====================================================
+-- STATE
+-- =====================================================
+
+local pump_active   = false
+local last_alt_log  = -999   -- tracks last logged alt to avoid GCS spam
+
+-- =====================================================
+-- HELPERS
+-- =====================================================
+
+local function status(msg)
+    gcs:send_text(5, "ALT TEST: " .. msg)
+end
+
+local function warning(msg)
+    gcs:send_text(2, "ALT TEST WARN: " .. msg)
+end
+
+-- Returns altitude above home in metres, or nil if AHRS not ready.
+-- ahrs:get_position() and ahrs:get_home() return altitudes in centimetres.
+-- SOURCE: ardupilot.org/plane/docs/common-lua-scripts.html
+local function get_alt_m()
+    local pos  = ahrs:get_position()
+    local home = ahrs:get_home()
+    if not pos or not home then return nil end
+    return (pos:alt() - home:alt()) * 0.01
+end
+
+-- =====================================================
+-- PUMP CONTROL
+-- =====================================================
+
+local function pump_on()
+    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_ON_PWM)
+    pump_active = true
+    status("Pump ON  (" .. PUMP_ON_PWM .. " PWM) — above " .. ALT_ON_M .. " m")
+end
+
+local function pump_off()
+    SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
+    pump_active = false
+    status("Pump OFF (" .. PUMP_OFF_PWM .. " PWM) — below " .. ALT_OFF_M .. " m")
+end
+
+-- =====================================================
+-- MAIN UPDATE LOOP
+-- =====================================================
+
+function update()
+    local alt = get_alt_m()
+
+    if not alt then
+        if pump_active then
+            warning("AHRS unavailable — forcing pump OFF")
+            SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
+            pump_active = false
+        end
+        return update, UPDATE_RATE_MS
+    end
+
+    -- Log altitude to GCS when it changes by >=0.1 m (reduces spam)
+    local rounded = math.floor(alt * 10 + 0.5) / 10
+    if math.abs(rounded - last_alt_log) >= 0.1 then
+        status(string.format("Alt: %.2f m | Pump: %s", alt, pump_active and "ON" or "OFF"))
+        last_alt_log = rounded
+    end
+
+    -- Hysteresis: only change state when altitude crosses a clear threshold
+    if (not pump_active) and (alt > ALT_ON_M) then
+        pump_on()
+    elseif pump_active and (alt < ALT_OFF_M) then
+        pump_off()
+    end
+
+    return update, UPDATE_RATE_MS
+end
+
+-- =====================================================
+-- STARTUP
+-- =====================================================
+
+SRV_Channels:set_output_pwm(PUMP_SERVO_FUNCTION, PUMP_OFF_PWM)
+pump_active = false
+
+status("=== TEST 1: ALTITUDE-ONLY PUMP TEST LOADED ===")
+status("Servo function : " .. PUMP_SERVO_FUNCTION)
+status("PWM OFF        : " .. PUMP_OFF_PWM)
+status("PWM ON         : " .. PUMP_ON_PWM)
+status("Pump ON  when > " .. ALT_ON_M  .. " m above home")
+status("Pump OFF when < " .. ALT_OFF_M .. " m above home")
+status("Ready — lift aircraft above " .. ALT_ON_M .. " m to activate pump")
+
+return update, UPDATE_RATE_MS
