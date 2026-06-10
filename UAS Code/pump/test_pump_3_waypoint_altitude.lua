@@ -19,10 +19,10 @@ local PUMP_OFF_PWM        = 1500
 local PUMP_ON_PWM         = 2000
 
 local RANGEFINDER_DOWN    = 25
-local ALT_THRESHOLD_CM    = 75
+local ALT_THRESHOLD_CM    = 200
 
-local DROP_START_WP       = 4
-local DROP_END_WP         = 5
+local DROP_START_WP       = 14
+local DROP_END_WP         = 15
 
 local UPDATE_RATE_MS      = 100
 local ARM_DELAY_MS        = 5000
