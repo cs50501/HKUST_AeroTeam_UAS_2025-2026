@@ -63,25 +63,25 @@ local OUTPUTS = {
     {
         name = "Elevator",
         func = SERVO_FUNC_ELEVATOR,
-        fts_pwm = 2000,
+        fts_pwm = 1900,
         required = true
     },
     {
         name = "Aileron",
         func = SERVO_FUNC_AILERON,
-        fts_pwm = 2000,
+        fts_pwm = 1900,
         required = true
     },
     {
         name = "Rudder",
         func = SERVO_FUNC_RUDDER,
-        fts_pwm = 2000,
+        fts_pwm = 1900,
         required = true
     },
     {
         name = "Flap",
         func = SERVO_FUNC_FLAP,
-        fts_pwm = 2000,
+        fts_pwm = 1750,
         required = false
     }
 }
