@@ -1,42 +1,47 @@
 -- =============================================================
--- LAND-AWAY RUNWAY ALERT - ArduPlane Lua
+-- LAND-AWAY RUNWAY ALERT + MANUAL SWITCH - ArduPlane Lua
 --
 -- Purpose:
--- If aircraft lands away from the runway, turn ON light + buzzer.
--- If aircraft lands inside runway rectangle, keep them OFF.
+-- If aircraft lands away from runway, turn ON light + buzzer.
+-- Light and buzzer are connected to the SAME relay output in parallel.
+--
+-- Manual switch:
+--   CH12 LOW  = force alert OFF and clear latch
+--   CH12 MID  = AUTO land-away detection
+--   CH12 HIGH = force alert ON
 --
 -- Output setup:
---   SERVO9_FUNCTION  = 94   -- Script Out 1, light
---   SERVO10_FUNCTION = 95   -- Script Out 2, buzzer
+--   SERVO10_FUNCTION = 95   -- Script Out 2, relay output
 --
--- Important:
---   HOME must be set at the centre of the runway / landing strip.
+-- HOME must be set at the centre of the runway / landing strip.
 -- =============================================================
 
-local LIGHT_FUNCTION  = 94
-local BUZZER_FUNCTION = 95
+local ALERT_FUNCTION = 95
 
-local LIGHT_OFF_PWM   = 1000
-local LIGHT_ON_PWM    = 2000
-local BUZZER_OFF_PWM  = 1000
-local BUZZER_ON_PWM   = 2000
+-- Relay output PWM
+-- If your relay is reversed, swap these two values.
+local ALERT_OFF_PWM = 1000
+local ALERT_ON_PWM  = 2000
+
+-- Manual switch input channel
+local MANUAL_RC_CH = 12
+
+-- CH12 thresholds
+-- CH12 LOW  ~= 1000 PWM
+-- CH12 MID  ~= 1500 PWM
+-- CH12 HIGH ~= 2000 PWM
+local SWITCH_LOW_PWM  = 1300
+local SWITCH_HIGH_PWM = 1700
 
 -- =========================
--- CHANGE THESE VALUES
+-- RUNWAY SETTINGS
 -- =========================
 
--- Full usable runway / grass strip size
-local RUNWAY_LENGTH_M = 120      -- total runway length
-local RUNWAY_WIDTH_M  = 30       -- total runway width
-
--- Runway direction in degrees.
--- 0   = North/South runway
--- 90  = East/West runway
--- 180 = South/North runway
--- 270 = West/East runway
+local RUNWAY_LENGTH_M = 120
+local RUNWAY_WIDTH_M  = 30
 local RUNWAY_HEADING_DEG = 90
 
--- GPS tolerance. Makes runway box slightly larger to avoid false trigger.
+-- GPS tolerance. Makes runway box slightly larger.
 local GPS_MARGIN_M = 10
 
 local UPDATE_RATE_MS = 1000
@@ -58,13 +63,11 @@ local function status(msg)
 end
 
 local function alert_on()
-    SRV_Channels:set_output_pwm(LIGHT_FUNCTION, LIGHT_ON_PWM)
-    SRV_Channels:set_output_pwm(BUZZER_FUNCTION, BUZZER_ON_PWM)
+    SRV_Channels:set_output_pwm(ALERT_FUNCTION, ALERT_ON_PWM)
 end
 
 local function alert_off()
-    SRV_Channels:set_output_pwm(LIGHT_FUNCTION, LIGHT_OFF_PWM)
-    SRV_Channels:set_output_pwm(BUZZER_FUNCTION, BUZZER_OFF_PWM)
+    SRV_Channels:set_output_pwm(ALERT_FUNCTION, ALERT_OFF_PWM)
 end
 
 local function deg_to_rad(deg)
@@ -79,13 +82,12 @@ local function inside_runway_rectangle(pos, home)
         return false, 0, 0
     end
 
-    -- ArduPilot bearing is centi-degrees, so convert to degrees
+    -- ArduPilot bearing is centi-degrees
     local bearing_deg = bearing / 100.0
 
     local angle_diff_deg = bearing_deg - RUNWAY_HEADING_DEG
     local angle_rad = deg_to_rad(angle_diff_deg)
 
-    -- Position resolved into runway axes
     local along_runway_m = distance * math.cos(angle_rad)
     local side_runway_m  = distance * math.sin(angle_rad)
 
@@ -101,7 +103,33 @@ end
 
 function update()
 
-    -- Once triggered, stay ON until battery/power removed
+    -- =========================
+    -- MANUAL CH12 OVERRIDE
+    -- =========================
+
+    local rc_pwm = rc:get_pwm(MANUAL_RC_CH)
+
+    if rc_pwm ~= nil then
+
+        -- CH12 LOW = force alert OFF and clear latch
+        if rc_pwm < SWITCH_LOW_PWM then
+            alert_latched = false
+            alert_off()
+            status("Manual LOW - alert forced OFF")
+            return update, UPDATE_RATE_MS
+        end
+
+        -- CH12 HIGH = force alert ON
+        if rc_pwm > SWITCH_HIGH_PWM then
+            alert_on()
+            status("Manual HIGH - alert forced ON")
+            return update, UPDATE_RATE_MS
+        end
+
+        -- CH12 MID = automatic land-away logic
+    end
+
+    -- Once automatically triggered, stay ON until CH12 LOW or power removed
     if alert_latched then
         alert_on()
         return update, UPDATE_RATE_MS
@@ -127,7 +155,7 @@ function update()
         return update, UPDATE_RATE_MS
     end
 
-    -- Now aircraft has flown before and is no longer flying = landed/crashed/stopped
+    -- Aircraft has flown before and is now no longer flying
     if not ahrs:home_is_set() then
         alert_off()
         status("Home not set, cannot check runway")
