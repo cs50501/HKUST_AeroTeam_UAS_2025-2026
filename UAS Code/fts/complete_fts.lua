@@ -1,32 +1,68 @@
 -- =============================================================
 -- FTS for ArduPlane
 -- UAS Challenge 2026
--- =============================================================
 --
--- RC7_OPTION = 301
+-- IMPORTANT:
+--   Set ONE RC channel to option 301.
+--   Example:
+--      RC11_OPTION = 301
+--   or if using RC7:
+--      RC7_OPTION = 301
 --
 -- SWITCH POSITIONS:
 --   LOW    = AUTO mode: RC loss and geofence can trigger FTS
 --   MIDDLE = FORCE FTS OFF / CLEAR all triggers
 --   HIGH   = FORCE FTS ON immediately
 --
--- AUTO-CLEAR BEHAVIOUR:
---   Geofence breach FTS clears when aircraft is back inside fence
---   RC-loss FTS clears when RC signal is regained
+-- FTS action:
+--   Motor OFF
+--   Elevator full nose up
+--   Aileron full right
+--   Rudder full right
+--   Flaps full deflection
+--   Pump OFF
+--
+-- Flaps:
+--   This version directly overrides physical outputs:
+--      SERVO5 = flap 1
+--      SERVO6 = flap 2
+--
+--   Therefore:
+--      SERVO5_FUNCTION = 2
+--      SERVO6_FUNCTION = 2
+--
+--   But during FTS, Lua directly commands SERVO5 and SERVO6.
 -- =============================================================
 
 gcs:send_text(0, "FTS: script loaded")
 
 -- =============================================================
--- CHANNEL INDICES, 0-based physical servo output numbers
+-- PHYSICAL SERVO OUTPUT CHANNELS
+-- Lua channel index is 0-based:
+--   SERVO1 = 0
+--   SERVO2 = 1
+--   SERVO3 = 2
+--   SERVO4 = 3
+--   SERVO5 = 4
+--   SERVO6 = 5
+--   SERVO7 = 6
+--   SERVO8 = 7
+--   SERVO9 = 8
+--   SERVO10 = 9
 -- =============================================================
 
-local AILERON_CH  = 0   -- SERVO1
-local ELEVATOR_CH = 1   -- SERVO2
-local THROTTLE_CH = 2   -- SERVO3
-local RUDDER_CH   = 3   -- SERVO4
-local FLAP_CH     = 4   -- SERVO5
-local PUMP_CH     = 7   -- SERVO8
+local AILERON_CH   = 0   -- SERVO1
+local ELEVATOR_CH  = 1   -- SERVO2
+local THROTTLE_CH  = 2   -- SERVO3
+local RUDDER_CH    = 3   -- SERVO4
+
+local FLAP1_CH     = 4   -- SERVO5
+local FLAP2_CH     = 5   -- SERVO6
+
+-- Change this if your pump is on another physical output.
+-- If pump is on SERVO8, use 7.
+-- If pump is on SERVO9, use 8.
+local PUMP_CH      = 7   -- SERVO8
 
 -- =============================================================
 -- SWITCH CONFIGURATION
@@ -43,15 +79,25 @@ local OVERRIDE_TIME_MS = 300
 
 -- =============================================================
 -- FTS OUTPUT PWM VALUES
--- Verify directions physically before flying
+--
+-- VERIFY ALL DIRECTIONS PHYSICALLY BEFORE FLYING.
+--
+-- If one flap moves the wrong way, change only that flap PWM:
+--   1900 -> 1100
+-- or
+--   1100 -> 1900
 -- =============================================================
 
-local THROTTLE_OFF_PWM  = 1000
-local ELEVATOR_UP_PWM   = 1025
-local AILERON_RIGHT_PWM = 1900
-local RUDDER_RIGHT_PWM  = 1900
-local FLAP_FULL_PWM     = 1900
-local PUMP_OFF_PWM      = 1500
+local THROTTLE_OFF_PWM   = 1000
+
+local ELEVATOR_UP_PWM    = 1025
+local AILERON_RIGHT_PWM  = 1900
+local RUDDER_RIGHT_PWM   = 1900
+
+local FLAP1_FULL_PWM     = 1900
+local FLAP2_FULL_PWM     = 1900
+
+local PUMP_OFF_PWM       = 1500
 
 -- =============================================================
 -- RC LOSS DETECTION
@@ -106,16 +152,23 @@ local function now_ms()
 end
 
 -- =============================================================
--- FTS OUTPUT
+-- APPLY FTS OUTPUTS
 -- =============================================================
 
 local function apply_FTS_outputs()
-    SRV_Channels:set_output_pwm_chan_timeout(THROTTLE_CH,  THROTTLE_OFF_PWM,  OVERRIDE_TIME_MS)
-    SRV_Channels:set_output_pwm_chan_timeout(ELEVATOR_CH,  ELEVATOR_UP_PWM,   OVERRIDE_TIME_MS)
-    SRV_Channels:set_output_pwm_chan_timeout(AILERON_CH,   AILERON_RIGHT_PWM, OVERRIDE_TIME_MS)
-    SRV_Channels:set_output_pwm_chan_timeout(RUDDER_CH,    RUDDER_RIGHT_PWM,  OVERRIDE_TIME_MS)
-    SRV_Channels:set_output_pwm_chan_timeout(FLAP_CH,      FLAP_FULL_PWM,     OVERRIDE_TIME_MS)
-    SRV_Channels:set_output_pwm_chan_timeout(PUMP_CH,      PUMP_OFF_PWM,      OVERRIDE_TIME_MS)
+    -- Main flight controls
+    SRV_Channels:set_output_pwm_chan_timeout(THROTTLE_CH, THROTTLE_OFF_PWM, OVERRIDE_TIME_MS)
+    SRV_Channels:set_output_pwm_chan_timeout(ELEVATOR_CH, ELEVATOR_UP_PWM, OVERRIDE_TIME_MS)
+    SRV_Channels:set_output_pwm_chan_timeout(AILERON_CH, AILERON_RIGHT_PWM, OVERRIDE_TIME_MS)
+    SRV_Channels:set_output_pwm_chan_timeout(RUDDER_CH, RUDDER_RIGHT_PWM, OVERRIDE_TIME_MS)
+
+    -- Direct flap output override
+    -- SERVO5 and SERVO6 are both flaps.
+    SRV_Channels:set_output_pwm_chan_timeout(FLAP1_CH, FLAP1_FULL_PWM, OVERRIDE_TIME_MS)
+    SRV_Channels:set_output_pwm_chan_timeout(FLAP2_CH, FLAP2_FULL_PWM, OVERRIDE_TIME_MS)
+
+    -- Pump off
+    SRV_Channels:set_output_pwm_chan_timeout(PUMP_CH, PUMP_OFF_PWM, OVERRIDE_TIME_MS)
 end
 
 -- =============================================================
@@ -172,6 +225,7 @@ local function check_manual_switch()
     end
 
     local pos = fts_switch:get_aux_switch_pos()
+    -- 0 = LOW, 1 = MID, 2 = HIGH
 
     if pos ~= last_switch_pos then
         last_switch_pos = pos
@@ -182,18 +236,23 @@ local function check_manual_switch()
             gcs:send_text(4, "FTS switch MID: FORCE OFF / CLEAR")
         elseif pos == 2 then
             gcs:send_text(0, "FTS switch HIGH: FORCE ON")
+        else
+            gcs:send_text(3, "FTS WARNING: unknown switch position")
         end
     end
 
     if pos == 0 then
+        -- Auto mode: RC loss and geofence can trigger FTS.
         manual_fts_active = false
         switch_force_off = false
 
     elseif pos == 1 then
+        -- Middle: force off and clear all triggers.
         switch_force_off = true
         clear_FTS()
 
     elseif pos == 2 then
+        -- High: force FTS on.
         manual_fts_active = true
         switch_force_off = false
     end
@@ -201,7 +260,6 @@ end
 
 -- =============================================================
 -- RC LOSS CHECK
--- Clears automatically when RC signal is regained
 -- =============================================================
 
 local function check_RC_loss()
@@ -232,13 +290,11 @@ local function check_RC_loss()
             gcs:send_text(5, "FTS: RC signal first detected")
         end
 
-        if rc_loss_fts_active then
-            gcs:send_text(5, "FTS: RC signal regained — RC-loss FTS cleared")
-        end
-
         rc_seen_once = true
         rc_loss_start = nil
-        rc_loss_fts_active = false
+
+        -- Do NOT auto-clear rc_loss_fts_active here.
+        -- Once FTS has triggered, use MID switch to clear.
         return
     end
 
@@ -263,7 +319,6 @@ end
 
 -- =============================================================
 -- GEOFENCE CHECK
--- Clears automatically when aircraft is back inside fence
 -- =============================================================
 
 local function safe_breach_to_number(breaches)
@@ -337,14 +392,10 @@ local function check_geofence()
         end
 
         geofence_fts_active = true
-
-    else
-        if geofence_fts_active then
-            gcs:send_text(5, "FTS: geofence clear — aircraft back inside fence")
-        end
-
-        geofence_fts_active = false
     end
+
+    -- Do NOT auto-clear geofence_fts_active here.
+    -- Once FTS has triggered, use MID switch to clear.
 end
 
 -- =============================================================
@@ -392,7 +443,7 @@ else
 end
 
 gcs:send_text(5, "FTS: LOW=AUTO, MID=CLEAR/OFF, HIGH=ON")
-gcs:send_text(5, "FTS: RC loss auto-clears when signal returns")
-gcs:send_text(5, "FTS: geofence auto-clears when back inside fence")
+gcs:send_text(5, "FTS: flaps use direct SERVO5/SERVO6 override")
+gcs:send_text(5, "FTS: RC/geofence FTS latch until MID clear")
 
 return update, UPDATE_RATE_MS
